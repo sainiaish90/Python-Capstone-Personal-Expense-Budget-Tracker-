@@ -1,0 +1,638 @@
+"""
+Personal Expense & Budget Tracker (Single-Application Project)
+Covers:
+- Phase 1: Schema, categories, budget & priority rules, JSON/CSV storage, CLI reports
+- Phase 2: Add, view, update, delete, search, input validation, file persistence
+- Phase 3: Pandas spending analytics & Matplotlib charts
+- Phase 4: Exception handling & automated valid/invalid/boundary tests
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+from datetime import datetime
+from typing import Any
+
+import matplotlib.pyplot as plt
+import pandas as pd
+
+DATA_FILE = "expenses.json"
+BACKUP_FILE = "expenses.bak.json"
+CSV_EXPORT_FILE = "expenses_export.csv"
+
+CHART_CATEGORY_PIE = "chart_spending_by_category.png"
+CHART_MODE_BAR = "chart_spending_by_payment_mode.png"
+CHART_BUDGET_BAR = "chart_budget_vs_actual.png"
+CHART_TREND_LINE = "chart_cumulative_spending.png"
+
+CATEGORIES = ["Food", "Travel", "Study", "Bills", "Shopping"]
+PAYMENT_MODES = ["UPI", "Cash", "Card"]
+PRIORITIES = ["Essential", "Optional"]
+
+MONTHLY_BUDGETS_INR = {
+    "Food": 3000.0,
+    "Travel": 1500.0,
+    "Study": 2000.0,
+    "Bills": 1500.0,
+    "Shopping": 1500.0,
+}
+
+
+class ExpenseValidationError(ValueError):
+    """Raised when expense inputs violate validation rules."""
+
+
+def validate_date(raw_date: str) -> str:
+    cleaned = raw_date.strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(cleaned, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    raise ExpenseValidationError(
+        f"Invalid date '{raw_date}'. Expected YYYY-MM-DD (e.g., 2026-12-05)."
+    )
+
+
+def validate_text(value: str, field_name: str, min_len: int = 2, max_len: int = 120) -> str:
+    cleaned = " ".join(value.strip().split())
+    if len(cleaned) < min_len or len(cleaned) > max_len:
+        raise ExpenseValidationError(
+            f"{field_name} must be between {min_len} and {max_len} characters."
+        )
+    return cleaned
+
+
+def validate_choice(value: str, allowed: list[str], field_name: str) -> str:
+    match = next((item for item in allowed if item.lower() == value.strip().lower()), None)
+    if match is None:
+        raise ExpenseValidationError(
+            f"Invalid {field_name} '{value}'. Allowed: {', '.join(allowed)}."
+        )
+    return match
+
+
+def validate_amount(raw_amount: Any, min_val: float = 1.0, max_val: float = 100000.0) -> float:
+    try:
+        amt = float(raw_amount)
+    except (TypeError, ValueError) as exc:
+        raise ExpenseValidationError("Amount must be a valid number.") from exc
+    if amt != amt or amt in (float("inf"), float("-inf")):
+        raise ExpenseValidationError("Amount must be a finite number.")
+    if not (min_val <= amt <= max_val):
+        raise ExpenseValidationError(
+            f"Amount must be between INR {min_val:.2f} and INR {max_val:.2f}."
+        )
+    return round(amt, 2)
+
+
+def sample_expenses() -> list[dict[str, Any]]:
+    yr = datetime.now().year
+    return [
+        {
+            "expense_id": 1,
+            "title": "Campus canteen lunch",
+            "notes": "Dal rice, roti, and salad",
+            "category": "Food",
+            "payment_mode": "UPI",
+            "priority": "Essential",
+            "amount": 120.0,
+            "date": f"{yr}-12-01",
+            "recorded_at": f"{yr}-12-01 13:20",
+        },
+        {
+            "expense_id": 2,
+            "title": "Metro and auto commute",
+            "notes": "Daily college travel pass top-up",
+            "category": "Travel",
+            "payment_mode": "UPI",
+            "priority": "Essential",
+            "amount": 450.0,
+            "date": f"{yr}-12-02",
+            "recorded_at": f"{yr}-12-02 08:40",
+        },
+        {
+            "expense_id": 3,
+            "title": "Python & statistics reference book",
+            "notes": "Practice workbook for lab exams",
+            "category": "Study",
+            "payment_mode": "Card",
+            "priority": "Essential",
+            "amount": 650.0,
+            "date": f"{yr}-12-03",
+            "recorded_at": f"{yr}-12-03 17:10",
+        },
+        {
+            "expense_id": 4,
+            "title": "Mobile data recharge",
+            "notes": "Monthly internet plan",
+            "category": "Bills",
+            "payment_mode": "UPI",
+            "priority": "Essential",
+            "amount": 299.0,
+            "date": f"{yr}-12-04",
+            "recorded_at": f"{yr}-12-04 10:05",
+        },
+        {
+            "expense_id": 5,
+            "title": "Desk organizer & pens",
+            "notes": "Stationery items",
+            "category": "Shopping",
+            "payment_mode": "Cash",
+            "priority": "Optional",
+            "amount": 380.0,
+            "date": f"{yr}-12-05",
+            "recorded_at": f"{yr}-12-05 11:15",
+        },
+    ]
+
+
+def _normalize_expense(raw: Any, fallback_id: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ExpenseValidationError("Each expense entry must be a JSON object.")
+
+    title = validate_text(str(raw.get("title", "")), "Title", 2, 100)
+    notes = str(raw.get("notes", "")).strip()
+    category = validate_choice(str(raw.get("category", "Food")), CATEGORIES, "category")
+    mode = validate_choice(str(raw.get("payment_mode", "UPI")), PAYMENT_MODES, "payment mode")
+    priority = validate_choice(str(raw.get("priority", "Essential")), PRIORITIES, "priority")
+    amount = validate_amount(raw.get("amount", 0))
+    exp_date = validate_date(str(raw.get("date", f"{datetime.now().year}-12-01")))
+
+    try:
+        eid = int(raw.get("expense_id", fallback_id))
+        if eid < 1:
+            eid = fallback_id
+    except (TypeError, ValueError):
+        eid = fallback_id
+
+    recorded_at = str(raw.get("recorded_at") or datetime.now().strftime("%Y-%m-%d %H:%M"))
+    return {
+        "expense_id": eid,
+        "title": title,
+        "notes": notes,
+        "category": category,
+        "payment_mode": mode,
+        "priority": priority,
+        "amount": amount,
+        "date": exp_date,
+        "recorded_at": recorded_at,
+    }
+
+
+def _read_json_records(filepath: str) -> list[dict[str, Any]]:
+    with open(filepath, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ExpenseValidationError("Expense JSON root must be a list.")
+    return [_normalize_expense(item, idx) for idx, item in enumerate(data, start=1)]
+
+
+def load_expenses(filepath: str = DATA_FILE) -> list[dict[str, Any]]:
+    if not os.path.exists(filepath):
+        print(f"[Info] '{filepath}' not found. Seeding sample expense records...")
+        records = sample_expenses()
+        save_expenses(records, filepath)
+        return records
+
+    try:
+        return _read_json_records(filepath)
+    except (json.JSONDecodeError, ExpenseValidationError, OSError) as exc:
+        print(f"[Warning] Problem reading '{filepath}': {exc}")
+        if os.path.exists(BACKUP_FILE):
+            try:
+                recovered = _read_json_records(BACKUP_FILE)
+                print(f"[Recovered] Restored {len(recovered)} records from '{BACKUP_FILE}'.")
+                return recovered
+            except Exception:
+                pass
+        print("[Info] Starting fresh with sample expense records.")
+        records = sample_expenses()
+        save_expenses(records, filepath)
+        return records
+
+
+def save_expenses(expenses: list[dict[str, Any]], filepath: str = DATA_FILE) -> None:
+    try:
+        if os.path.exists(filepath):
+            shutil.copy2(filepath, BACKUP_FILE)
+        tmp_path = f"{filepath}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(expenses, f, indent=2)
+        os.replace(tmp_path, filepath)
+        if expenses:
+            pd.DataFrame(expenses).to_csv(CSV_EXPORT_FILE, index=False)
+    except OSError as exc:
+        print(f"[Error] Failed to save records: {exc}")
+
+
+def _next_expense_id(expenses: list[dict[str, Any]]) -> int:
+    if not expenses:
+        return 1
+    return max(e["expense_id"] for e in expenses) + 1
+
+
+def add_expense(
+    expenses: list[dict[str, Any]],
+    title: str,
+    notes: str,
+    category: str,
+    payment_mode: str,
+    priority: str,
+    amount: float,
+    date_str: str,
+) -> dict[str, Any]:
+    entry = {
+        "expense_id": _next_expense_id(expenses),
+        "title": validate_text(title, "Title", 2, 100),
+        "notes": notes.strip(),
+        "category": validate_choice(category, CATEGORIES, "category"),
+        "payment_mode": validate_choice(payment_mode, PAYMENT_MODES, "payment mode"),
+        "priority": validate_choice(priority, PRIORITIES, "priority"),
+        "amount": validate_amount(amount),
+        "date": validate_date(date_str),
+        "recorded_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    expenses.append(entry)
+    return entry
+
+
+def view_expenses(expenses: list[dict[str, Any]], header: str = "ALL EXPENSES") -> None:
+    print(f"\n--- {header} ({len(expenses)} entries) ---")
+    if not expenses:
+        print("No expenses recorded.")
+        return
+
+    print(
+        f"{'ID':<4} | {'Title':<25} | {'Category':<9} | {'Mode':<5} | "
+        f"{'Priority':<9} | {'Amount':>9} | {'Date'}"
+    )
+    print("-" * 92)
+    for e in expenses:
+        short_title = e["title"][:22] + "..." if len(e["title"]) > 25 else e["title"]
+        print(
+            f"{e['expense_id']:<4} | {short_title:<25} | {e['category']:<9} | "
+            f"{e['payment_mode']:<5} | {e['priority']:<9} | Rs.{e['amount']:>6.2f} | {e['date']}"
+        )
+
+
+def search_expenses(expenses: list[dict[str, Any]], keyword: str) -> list[dict[str, Any]]:
+    kw = keyword.strip().lower()
+    if not kw:
+        raise ExpenseValidationError("Search keyword cannot be empty.")
+    return [
+        e
+        for e in expenses
+        if kw in e["title"].lower()
+        or kw in e["notes"].lower()
+        or kw in e["category"].lower()
+        or kw in e["payment_mode"].lower()
+        or kw in e["priority"].lower()
+    ]
+
+
+def update_expense(
+    expenses: list[dict[str, Any]],
+    expense_id: int,
+    **updates: Any,
+) -> dict[str, Any]:
+    item = next((e for e in expenses if e["expense_id"] == expense_id), None)
+    if item is None:
+        raise KeyError(f"Expense ID {expense_id} not found.")
+
+    if "title" in updates and updates["title"]:
+        item["title"] = validate_text(updates["title"], "Title", 2, 100)
+    if "notes" in updates and updates["notes"]:
+        item["notes"] = str(updates["notes"]).strip()
+    if "category" in updates and updates["category"]:
+        item["category"] = validate_choice(updates["category"], CATEGORIES, "category")
+    if "payment_mode" in updates and updates["payment_mode"]:
+        item["payment_mode"] = validate_choice(
+            updates["payment_mode"], PAYMENT_MODES, "payment mode"
+        )
+    if "priority" in updates and updates["priority"]:
+        item["priority"] = validate_choice(updates["priority"], PRIORITIES, "priority")
+    if "amount" in updates and updates["amount"] is not None:
+        item["amount"] = validate_amount(updates["amount"])
+    if "date" in updates and updates["date"]:
+        item["date"] = validate_date(updates["date"])
+
+    return item
+
+
+def delete_expense(expenses: list[dict[str, Any]], expense_id: int) -> dict[str, Any]:
+    item = next((e for e in expenses if e["expense_id"] == expense_id), None)
+    if item is None:
+        raise KeyError(f"Expense ID {expense_id} not found.")
+    expenses.remove(item)
+    return item
+
+
+def analyze_expenses(expenses: list[dict[str, Any]]) -> dict[str, Any]:
+    if not expenses:
+        return {
+            "total_entries": 0,
+            "total_spent": 0.0,
+            "avg_expense": 0.0,
+            "total_budget": sum(MONTHLY_BUDGETS_INR.values()),
+            "budget_used_pct": 0.0,
+            "by_category": {},
+            "by_mode": {},
+            "by_priority": {},
+        }
+
+    df = pd.DataFrame(expenses)
+    total_entries = len(df)
+    total_spent = round(float(df["amount"].sum()), 2)
+    avg_expense = round(float(df["amount"].mean()), 2)
+    total_budget = round(sum(MONTHLY_BUDGETS_INR.values()), 2)
+    budget_used_pct = round((total_spent / total_budget) * 100, 1) if total_budget else 0.0
+
+    by_category = df.groupby("category")["amount"].sum().round(2).to_dict()
+    by_mode = df.groupby("payment_mode")["amount"].sum().round(2).to_dict()
+    by_priority = df.groupby("priority")["amount"].sum().round(2).to_dict()
+
+    return {
+        "total_entries": total_entries,
+        "total_spent": total_spent,
+        "avg_expense": avg_expense,
+        "total_budget": total_budget,
+        "budget_used_pct": budget_used_pct,
+        "by_category": by_category,
+        "by_mode": by_mode,
+        "by_priority": by_priority,
+    }
+
+
+def print_spending_report(expenses: list[dict[str, Any]]) -> None:
+    s = analyze_expenses(expenses)
+    print("\n=========== SPENDING & BUDGET REPORT ===========")
+    print(f"Total Entries       : {s['total_entries']}")
+    print(f"Total Spent         : Rs.{s['total_spent']:.2f}")
+    print(f"Average Expense     : Rs.{s['avg_expense']:.2f}")
+    print(f"Total Budget Cap    : Rs.{s['total_budget']:.2f}")
+    print(f"Budget Utilized     : {s['budget_used_pct']}%")
+
+    print("\nCategory Spending vs. Budget:")
+    for cat in CATEGORIES:
+        spent = float(s["by_category"].get(cat, 0.0))
+        budget = MONTHLY_BUDGETS_INR.get(cat, 0.0)
+        rem = budget - spent
+        print(f"  {cat:<10}: Rs.{spent:>7.2f} / Rs.{budget:>7.2f}  (Remaining: Rs.{rem:>+7.2f})")
+
+    print("\nBy Payment Mode:")
+    for mode, amt in s["by_mode"].items():
+        print(f"  {mode:<10}: Rs.{float(amt):>7.2f}")
+
+    print("\nBy Priority:")
+    for prio, amt in s["by_priority"].items():
+        print(f"  {prio:<10}: Rs.{float(amt):>7.2f}")
+    print("================================================")
+
+
+def generate_charts(expenses: list[dict[str, Any]]) -> list[str]:
+    if not expenses:
+        print("[Info] No expense records available to plot.")
+        return []
+
+    df = pd.DataFrame(expenses)
+    saved: list[str] = []
+
+    # 1. Pie chart: Spending share by category
+    cat_totals = df.groupby("category")["amount"].sum()
+    plt.figure(figsize=(6.5, 5))
+    plt.pie(cat_totals.values, labels=cat_totals.index, autopct="%1.1f%%", startangle=140)
+    plt.title("Spending Share by Category (INR)")
+    plt.tight_layout()
+    plt.savefig(CHART_CATEGORY_PIE, dpi=150)
+    plt.close()
+    saved.append(CHART_CATEGORY_PIE)
+
+    # 2. Bar chart: Spending by payment mode
+    mode_totals = df.groupby("payment_mode")["amount"].sum()
+    plt.figure(figsize=(6.5, 4.5))
+    plt.bar(mode_totals.index, mode_totals.values)
+    plt.title("Spending by Payment Mode (INR)")
+    plt.xlabel("Payment Mode")
+    plt.ylabel("Amount (INR)")
+    plt.grid(axis="y", linestyle="--", alpha=0.4)
+    plt.tight_layout()
+    plt.savefig(CHART_MODE_BAR, dpi=150)
+    plt.close()
+    saved.append(CHART_MODE_BAR)
+
+    # 3. Bar chart: Budget vs. Actual by category
+    actuals = [float(df[df["category"] == c]["amount"].sum()) for c in CATEGORIES]
+    budgets = [MONTHLY_BUDGETS_INR[c] for c in CATEGORIES]
+    x = range(len(CATEGORIES))
+    w = 0.36
+    plt.figure(figsize=(7.5, 4.5))
+    plt.bar([i - w / 2 for i in x], budgets, width=w, label="Budget")
+    plt.bar([i + w / 2 for i in x], actuals, width=w, label="Actual Spent")
+    plt.title("Budget vs. Actual Spending by Category")
+    plt.xlabel("Category")
+    plt.ylabel("Amount (INR)")
+    plt.xticks(list(x), CATEGORIES)
+    plt.legend()
+    plt.grid(axis="y", linestyle="--", alpha=0.4)
+    plt.tight_layout()
+    plt.savefig(CHART_BUDGET_BAR, dpi=150)
+    plt.close()
+    saved.append(CHART_BUDGET_BAR)
+
+    # 4. Line chart: Cumulative spending over time
+    df_sorted = df.copy()
+    df_sorted["parsed_date"] = pd.to_datetime(df_sorted["date"], errors="coerce")
+    df_sorted = df_sorted.dropna(subset=["parsed_date"]).sort_values("parsed_date")
+    daily_cum = df_sorted.groupby("parsed_date")["amount"].sum().cumsum()
+
+    plt.figure(figsize=(7.5, 4.5))
+    plt.plot(daily_cum.index, daily_cum.values, marker="o")
+    plt.title("Cumulative Spending Over Time (INR)")
+    plt.xlabel("Date")
+    plt.ylabel("Cumulative Spent (INR)")
+    plt.xticks(rotation=25)
+    plt.grid(True, linestyle="--", alpha=0.4)
+    plt.tight_layout()
+    plt.savefig(CHART_TREND_LINE, dpi=150)
+    plt.close()
+    saved.append(CHART_TREND_LINE)
+
+    return saved
+
+
+def run_tests() -> None:
+    print("\n=== PHASE 4: EXPENSE VALIDATION & EXCEPTION TESTS ===")
+    passed = 0
+    total = 0
+
+    def check(ok: bool, msg: str) -> None:
+        nonlocal passed, total
+        total += 1
+        if ok:
+            passed += 1
+            print(f"[PASS] {msg}")
+        else:
+            print(f"[FAIL] {msg}")
+
+    sample_list: list[dict[str, Any]] = []
+    rec = add_expense(
+        sample_list, "Notebook set", "4 ruled notebooks", "Study", "UPI", "Essential", 240.0, "2026-12-05"
+    )
+    check(rec["expense_id"] == 1 and rec["amount"] == 240.0, "Valid add_expense")
+
+    b_low = add_expense(
+        sample_list, "Tea", "Evening chai", "Food", "Cash", "Optional", 1.0, "2026-12-05"
+    )
+    check(b_low["amount"] == 1.0, "Lower boundary amount Rs.1.00 accepted")
+
+    upd = update_expense(sample_list, 1, amount=260.0)
+    check(upd["amount"] == 260.0, "Valid update_expense")
+
+    check(len(search_expenses(sample_list, "notebook")) == 1, "Valid search_expenses")
+
+    for bad_fn, err_cls, label in [
+        (lambda: add_expense(sample_list, "A", "", "Food", "UPI", "Essential", 50.0, "2026-12-05"), ExpenseValidationError, "Short title rejected"),
+        (lambda: add_expense(sample_list, "Snack", "", "Food", "UPI", "Essential", 50.0, "05/12/2026"), ExpenseValidationError, "Invalid date format rejected"),
+        (lambda: add_expense(sample_list, "Snack", "", "Food", "Crypto", "Essential", 50.0, "2026-12-05"), ExpenseValidationError, "Invalid payment mode rejected"),
+        (lambda: add_expense(sample_list, "Snack", "", "Food", "UPI", "Essential", 0.0, "2026-12-05"), ExpenseValidationError, "Zero amount rejected"),
+        (lambda: update_expense(sample_list, 999, amount=10.0), KeyError, "Missing ID raises KeyError on update"),
+        (lambda: delete_expense(sample_list, 999), KeyError, "Missing ID raises KeyError on delete"),
+    ]:
+        try:
+            bad_fn()
+            check(False, f"{label} (expected {err_cls.__name__})")
+        except err_cls:
+            check(True, label)
+
+    delete_expense(sample_list, 1)
+    check(len(sample_list) == 1, "Valid delete_expense")
+    print(f"Test result: {passed}/{total} passed.")
+
+
+def show_menu() -> None:
+    print("\n====================================")
+    print("   PERSONAL EXPENSE & BUDGET SYSTEM")
+    print("====================================")
+    print("1. Add New Expense")
+    print("2. View All Expenses")
+    print("3. Update Expense")
+    print("4. Delete Expense")
+    print("5. Search Expenses")
+    print("6. View Spending Report")
+    print("7. Generate Charts")
+    print("8. Exit")
+
+
+def main() -> None:
+    if "--test" in sys.argv:
+        run_tests()
+        return
+
+    if "--demo" in sys.argv:
+        demo = sample_expenses()
+        save_expenses(demo)
+        view_expenses(demo, "DEMO EXPENSE RECORDS")
+        print_spending_report(demo)
+        charts = generate_charts(demo)
+        print(f"\nGenerated charts: {', '.join(charts)}")
+        run_tests()
+        return
+
+    expenses = load_expenses(DATA_FILE)
+
+    while True:
+        show_menu()
+        choice = input("Enter your choice: ").strip()
+
+        try:
+            if choice == "1":
+                title = input("Enter expense title: ")
+                notes = input("Enter notes: ")
+                cat = input(f"Enter category ({'/'.join(CATEGORIES)}): ")
+                mode = input(f"Enter payment mode ({'/'.join(PAYMENT_MODES)}): ")
+                prio = input(f"Enter priority ({'/'.join(PRIORITIES)}): ")
+                amt = float(input("Enter amount (INR): ").strip())
+                dt = input("Enter date (YYYY-MM-DD): ")
+
+                created = add_expense(expenses, title, notes, cat, mode, prio, amt, dt)
+                save_expenses(expenses, DATA_FILE)
+                print(f"[Success] Added Expense #{created['expense_id']}: {created['title']}")
+
+            elif choice == "2":
+                view_expenses(expenses, "ALL EXPENSES")
+
+            elif choice == "3":
+                view_expenses(expenses, "SELECT EXPENSE TO UPDATE")
+                raw_id = input("Enter Expense ID: ").strip()
+                if not raw_id.isdigit():
+                    raise ExpenseValidationError("Expense ID must be a positive number.")
+                eid = int(raw_id)
+
+                new_title = input("New title (Enter to keep): ").strip()
+                new_notes = input("New notes (Enter to keep): ").strip()
+                new_cat = input(f"New category ({'/'.join(CATEGORIES)}, Enter to keep): ").strip()
+                new_mode = input(f"New payment mode ({'/'.join(PAYMENT_MODES)}, Enter to keep): ").strip()
+                new_prio = input(f"New priority ({'/'.join(PRIORITIES)}, Enter to keep): ").strip()
+                new_amt_raw = input("New amount in INR (Enter to keep): ").strip()
+                new_date = input("New date YYYY-MM-DD (Enter to keep): ").strip()
+
+                updated = update_expense(
+                    expenses,
+                    eid,
+                    title=new_title or None,
+                    notes=new_notes or None,
+                    category=new_cat or None,
+                    payment_mode=new_mode or None,
+                    priority=new_prio or None,
+                    amount=float(new_amt_raw) if new_amt_raw else None,
+                    date=new_date or None,
+                )
+                save_expenses(expenses, DATA_FILE)
+                print(f"[Success] Updated Expense #{updated['expense_id']} (Rs.{updated['amount']:.2f}).")
+
+            elif choice == "4":
+                view_expenses(expenses, "SELECT EXPENSE TO DELETE")
+                raw_id = input("Enter Expense ID: ").strip()
+                if not raw_id.isdigit():
+                    raise ExpenseValidationError("Expense ID must be a positive number.")
+                removed = delete_expense(expenses, int(raw_id))
+                save_expenses(expenses, DATA_FILE)
+                print(f"[Success] Deleted Expense #{removed['expense_id']}: {removed['title']}")
+
+            elif choice == "5":
+                kw = input("Enter keyword to search: ")
+                matches = search_expenses(expenses, kw)
+                view_expenses(matches, f"SEARCH RESULTS FOR '{kw.strip()}'")
+
+            elif choice == "6":
+                print_spending_report(expenses)
+
+            elif choice == "7":
+                files = generate_charts(expenses)
+                if files:
+                    print("[Success] Charts generated:", ", ".join(files))
+
+            elif choice == "8":
+                save_expenses(expenses, DATA_FILE)
+                print("Saved records. Exiting Personal Expense & Budget System.")
+                break
+
+            else:
+                print("[Invalid Choice] Please choose an option from 1 to 8.")
+
+        except ExpenseValidationError as exc:
+            print(f"[Validation Error] {exc}")
+        except KeyError as exc:
+            print(f"[Not Found] {exc}")
+        except ValueError as exc:
+            print(f"[Input Error] {exc}")
+        except Exception as exc:
+            print(f"[Error] {exc}")
+
+
+if __name__ == "__main__":
+    main()
